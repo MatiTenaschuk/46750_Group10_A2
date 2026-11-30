@@ -262,7 +262,7 @@ def compute_metrics(res, res_R, cap):
         # DSO
         "exceedance": exceedance,
         "congestion_removed": 1 - exceedance / exceedance_R if exceedance_R > 0 else float("nan"),
-        "hours_above": int((P > cap + 1e-6).sum()),
+        "hours_above": int((P > cap + 1e-3).sum()),
         "peak": float(P.max()),
         "peak_reduction": float(1 - P.max() / P_R.max()) if P_R.max() > 0 else float("nan"),
         "tariff_revenue_lost": res_R["cost_tariffs"] - res["cost_tariffs"],
@@ -458,6 +458,7 @@ def run(com, out, *, sensitivity=False, settlement=False):
     cap = com.contract.capacity_limit_kW
 
     results = {model: getattr(CommunityModel, model)(com).solve() for model in ("R", "I", "C")}
+    print("********************")
     metrics = {name: compute_metrics(res, results["R"], cap) for name, res in results.items()}
 
     # Table: one row per metric, one column per model
@@ -483,7 +484,7 @@ def run(com, out, *, sensitivity=False, settlement=False):
     # Figure: import against the cap and internal price
     plot_import_vs_cap(results, com, str(out / "import_vs_cap"))
     print(f"Figure saved in {out}")
-
+    print(f"Figure saved in {out}")
     if sensitivity:
         run_sensitivity(com, out)
     if settlement:
