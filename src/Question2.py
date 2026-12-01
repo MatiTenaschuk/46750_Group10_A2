@@ -1,23 +1,23 @@
-"""Question 2: the pricing problem M^DP
+"""Question 2: the pricing problem M^DP, the three requirements one at a time, and the sensitivity to the cap.
+
+    python main.py q2 --time-limit 600                     # base case
+    python main.py q2 --sensitivity --time-limit 300       # sweep of the cap factor f
+    python main.py q2 --plot-only                          # Figures
+    python main.py q2 --loose-cap 2 3 4 5 6 8              # model C alone at loose caps: where the cap stops binding
 
 --------------------------------------------
 M^DP = M^C  +  posted prices x_t  +  every member's KKT conditions.
     * Everything M^C already has (members' variables and constraints, connection point, cap, objective) is built by
       the parent class CommunityModel (Question 1).
-    * What is new is added in PricingModel.build():
-          prices x_t .............................  (decision variables), 0 <= x_t <= x_max
-          multipliers of every member ............  (Lagrangian),
-          stationarity conditions ................
-          complementarity (big-M or SOS1) ........
-          budget balance, individual rationality .
-    * Validation (validate_dp) like the professor's `validate`, adapted to members.
+    * IR benchmark (ir_benchmark): each member's cost under its own individual contract.
 
 Notation: report <-> code
-    x_t                         self.x[t]
+    x_t, x_{i,t}                self.x[t], self.x[i, t]  (self.price(i, t))
     l, d+, d-, pv               v["load"], v["dev_pos"], v["dev_neg"], v["pv"]        (v = self.member_vars[i])
     p^ch, p^dis, e              v["charge"], v["discharge"], v["soc"]
-    q_{i,t} (net consumption)   self.net[i][t]
-    lambda, theta, omega, mu, psi, zeta, sigma, nu, upsilon, xi, phi    self.duals[i]["lam"], ["theta"], ...
+    n_{i,t} (net consumption)   self.net[i][t]
+    lambda, eta, omega, mu, psi, zeta, sigma, nu, upsilon, xi, phi    self.duals[i]["lam"], ["theta"], ...
+    D_i, B_i, w_i               self.dual_obj[i], benchmark[i], self.w[i]
 """
 from pathlib import Path
 
@@ -26,7 +26,7 @@ from gurobipy import GRB
 import numpy as np
 import pandas as pd
 
-from src.Question1 import CommunityModel, add_member
+from src.Question1 import CommunityModel, add_member, with_cap_factor, break_even
 
 
 class PricingModel(CommunityModel):
@@ -40,13 +40,14 @@ class PricingModel(CommunityModel):
     """
 
     def __init__(self, com, method="bigM", x_max=None, M_dual=None, time_limit=600, mip_gap=1e-4,
-                 budget_balance=False, benchmark=None, soft_ir=False, ir_penalty=100.0,
-                 discriminate=False, name="DP", verbose=False):
+                 budget_balance=False, benchmark=None, soft_ir=False, discriminate=False, name="DP", verbose=False):
         """budget_balance : True -> the manager collects exactly what it pays the DSO over the day
         benchmark      : {member: cost alone} -> individual rationality: no member pays more than alone
-        soft_ir        : True -> a member may pay more than alone, by w_i >= 0, at a cost of ir_penalty per DKK in the
-                          objective. Used when the hard version is infeasible: the members with w_i > 0 are the ones
-                          that block, and w_i is how much they would have to be given.
+        soft_ir        : True -> a member may pay more than alone, by w_i >= 0. Used when the hard version is
+                         infeasible: the members with w_i > 0 are the ones that block, and w_i is how much they would
+                         have to be given. Solved lexicographically, in two stages: (1) minimize sum_i w_i alone; its
+                         best bound certifies whether IR can be met at all (bound > 0: proven impossible); (2) keep
+                         sum_i w_i at that value and minimize the community cost.
         discriminate   : True -> one price x_{i,t} per member and hour instead of one x_t for everybody (per-consumer
                          price discrimination). Everything else is unchanged."""
         # M^DP has the connection point of M^C: one meter, the community cap, the discounted tariffs
@@ -64,7 +65,7 @@ class PricingModel(CommunityModel):
         self.M_dual = float(M_dual) if M_dual is not None else 4 * self.x_max
         self.time_limit, self.mip_gap = time_limit, mip_gap
         self.budget_balance, self.benchmark = budget_balance, benchmark
-        self.soft_ir, self.ir_penalty = soft_ir, ir_penalty
+        self.soft_ir = soft_ir
         self.discriminate = discriminate
 
     def build(self):
@@ -234,26 +235,50 @@ class PricingModel(CommunityModel):
                     m.addConstr(self.dual_obj[i] <= self.benchmark[i] + self.w[i], name=f"IR_{i}")
                 else:
                     m.addConstr(self.dual_obj[i] <= self.benchmark[i], name=f"IR_{i}")
-            if self.soft_ir:
-                m.update()                       # so that getObjective() returns M^C's objective, set in build()
-                m.setObjective(m.getObjective() + self.ir_penalty * gp.quicksum(self.w.values()), GRB.MINIMIZE)
-
+        if self.soft_ir:
+            m.update()                       # so that getObjective() returns M^C's objective, set in build()
+            self.cost_expr = m.getObjective()                  # the community cost (M^C's objective)
+            self.w_total = gp.quicksum(self.w.values())
+       
 
     # --- solve -------------------------------------------------------------------------------------------------
     def solve(self):
         if not hasattr(self, "m"):
             self.build()
-        self.m.Params.TimeLimit = self.time_limit      # a MILP can take time, stop after time_limit seconds ...
+        self.m.Params.TimeLimit = self.time_limit      # a MILP can take time, stop after time_limit seconds 
         self.m.Params.MIPGap = self.mip_gap            # or when the solution is proven within mip_gap of the best
+        lexicographic = self.soft_ir and self.benchmark is not None
+        stage1 = {}
+        if lexicographic:
+            # Stage 1: how little money must the blockers be given, at least? 
+            # w_bound > 0 proves that no price satisfies BB + IR (infeasible, not just slow)
+            self.m.setObjective(self.w_total, GRB.MINIMIZE)
+            self.m.Params.MIPGap, self.m.Params.MIPGapAbs = 0.0, 1e-4      # absolute gap: the target may be 0
+            self.m.Params.MIPFocus = 1                     # stage 1: put the effort on finding smaller sum w
+            self.m.optimize()
+            self._check_solution()
+            stage1 = {"w_star": self.m.ObjVal, "w_bound": max(0.0, self.m.ObjBound), "w_mip_gap_abs":
+                      self.m.ObjVal - self.m.ObjBound, "w_status": self._status(), "w_time": self.m.Runtime}
+            # Stage 2: among the prices that give the blockers no more than w_star, the cheapest for the community.
+            for v in self.m.getVars():
+                v.Start = v.X                                               # stage 1's solution is feasible
+            self.m.addConstr(self.w_total <= stage1["w_star"] + 1e-4, name="lexicographic_w")
+            self.m.setObjective(self.cost_expr, GRB.MINIMIZE)
+            self.m.Params.MIPGap, self.m.Params.MIPGapAbs = self.mip_gap, 1e-10
+            self.m.Params.MIPFocus = 0
         self.m.optimize()
-        ok = self.m.Status == GRB.OPTIMAL or (self.m.Status == GRB.TIME_LIMIT and self.m.SolCount > 0)
-        if not ok:
-            raise RuntimeError(f"Model {self.name}: no solution (Gurobi status {self.m.Status}; 3 = infeasible)")
+        self._check_solution()
         res = self._collect()                          # same keys as R, I, C (Question 1)
         T, ids = self.T, self.ids
-        res["status"] = "OPTIMAL" if self.m.Status == GRB.OPTIMAL else "TIME_LIMIT"
+        res["status"] = self._status()
         res["mip_gap"] = self.m.MIPGap
-        res["solve_time"] = self.m.Runtime
+        res["solve_time"] = self.m.Runtime + stage1.get("w_time", 0.0)
+        res.update(stage1)
+        if lexicographic:
+            # what the slack model says about the requirement
+            res["IR_verdict"] = ("met" if stage1["w_star"] <= 1e-3 else
+                                 "impossible (proven)" if stage1["w_bound"] > 1e-3 else
+                                 "not met, not proven impossible (time limit)")
         res["n_binaries"] = self.m.NumBinVars
         # the price every member sees; with discrimination, res["x"] is the average over the members (for printing)
         res["x_member"] = {i: np.array([self.price(i, t).X for t in T]) for i in ids}
@@ -266,10 +291,26 @@ class PricingModel(CommunityModel):
         res["collected"] = sum(res["payment"].values())                        # members -> manager
         res["paid"] = self.dso_cost.getValue()                                 # manager -> DSO
         res["ir_slack"] = {i: self.w[i].X for i in self.w}                     # soft IR: extra paid vs alone
-        if self.soft_ir:                                                       # the community cost without penalty
-            res["cost"] -= self.ir_penalty * sum(res["ir_slack"].values())
         return res
+    
+    def _status(self):
+        return "OPTIMAL" if self.m.Status == GRB.OPTIMAL else "TIME_LIMIT"
 
+    def _check_solution(self):
+        ok = self.m.Status == GRB.OPTIMAL or (self.m.Status == GRB.TIME_LIMIT and self.m.SolCount > 0)
+        if not ok:
+            raise RuntimeError(f"Model {self.name}: no solution (Gurobi status {self.m.Status}; 3 = infeasible)")
+
+# --- IR benchmark -------------------------------------------------------------------------------------------
+def ir_benchmark(com):
+    """The benchmark of individual rationality: each member's cost under its own individual contract, M^I
+     Returns {member: cost [DKK]}."""
+    return CommunityModel.I(com).solve()["member_cost"]
+
+
+def cost_no_contract(com):
+    """Each member's cost without any contract, M^R: not imposed, only reported (worse_off_vs_R)."""
+    return CommunityModel.R(com).solve()["member_cost"]
 
 # --- validation -------------------------------------------------------------------------------------------
 def member_alone(d, x, extra=None):
@@ -468,7 +509,8 @@ def check_C_prices(com, res_C, method="bigM", *, time_limit=600):
 
 # --- run --------------------------------------------------------------------------------------------------------------------
 def member_table(com, res, benchmark):
-    """Per member: slope class, assets, cost alone (benchmark), cost in M^DP, gain, and the IR slack if any."""
+    """Per member: slope class, assets, cost under its individual contract (the IR benchmark), cost in M^DP, gain,
+    and the IR slack if any."""
     rows = []
     for d in com.members:
         i = d.consumer_id
@@ -527,64 +569,95 @@ def solve_experiment(com, name, method, time_limit, start=None, *, fixed_prices=
     return model, res
 
 
-def run(com, out, *, day="d1", method="bigM", time_limit=15, benchmark="I", skip_indifference=False):
-    """Run the deterministic pricing experiments for a loaded community."""
+def solve_uniform_ir(com, name, method, time_limit, start, benchmark):
+    """BB + IR with one uniform price, the hard case: soft IR, solved in two stages (min sum w, then min cost),
+    started from the budget-balanced solution (feasible here, with w_i = what each member pays above its benchmark)."""
+    return solve_experiment(com, name, method, time_limit, start=start, budget_balance=True,
+                            benchmark=benchmark, soft_ir=True)
+
+
+def step_summary(name, res, res_C, benchmark, cap, cost_R=None):
+    """One row of the steps table: community, manager, members and DSO points of view. IR is imposed against
+    `benchmark`; with cost_R (each member's cost without contract) it is also reported against M^R."""
+    worse = [i for i in benchmark if res["member_cost"][i] > benchmark[i] + 1e-4]
+    worse_R = [i for i in cost_R if res["member_cost"][i] > cost_R[i] + 1e-4] if cost_R else []
+    return {"step": name, "status": res["status"], "mip_gap": res["mip_gap"], "time_s": res["solve_time"],
+            # community
+            "cost": res["cost"], "loss_vs_C": res["cost"] - res_C["cost"],
+            "value_vs_best_alone": sum(benchmark.values()) - res["cost"],
+            # manager
+            "collected": res["collected"], "paid_DSO": res["paid"], "manager_keeps": res["collected"] - res["paid"],
+            # members
+            "worse_off": len(worse), "worse_off_list": " ".join(worse),
+            "worse_off_vs_R": len(worse_R), "worse_off_vs_R_list": " ".join(worse_R),
+            "w_total": sum(res["ir_slack"].values()) if res["ir_slack"] else np.nan,
+            "w_bound": res.get("w_bound", np.nan), "IR_verdict": res.get("IR_verdict", ""),
+            # DSO
+            "exceedance_kWh": float(np.maximum(res["P_imp"] - cap, 0).sum()), "peak_kW": float(res["P_imp"].max())}
+
+
+def run_base_case(com, out, *, day="d1", method="bigM", time_limit=15, skip_indifference=False):
+    """The four steps on one community: cap only, + budget balance, + IR with a uniform price, + IR
+    with per-member prices, each started from the previous one. Saves the tables in `out`."""
+    from src.plotting import plot_q2_base_case
+
     cap = com.contract.capacity_limit_kW
-    out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
+    tag = f"{method}_{day}"
     res_C = CommunityModel.C(com).solve()
-    res_B = getattr(CommunityModel, benchmark)(com).solve()      # each member's cost alone: the IR benchmark
-    ir_costs = res_B["member_cost"]
+    bench = ir_benchmark(com)                                         # each member's IR benchmark: M^I
+    cost_R = cost_no_contract(com)                                    # also reported: each member's cost without contract
+    print(f"IR benchmark (individual contracts, M^I): sum {sum(bench.values()):.2f} DKK vs C^C = {res_C['cost']:.2f} DKK")
 
-    summary = {}
-    previous = None
-    print(f"=== Experiment 1: cap only ({method}), day {day} ===")
+    # ---------------------------------------------------------------- step 1: cap only
     model, res = solve_experiment(com, "cap only", method, time_limit)
-    if res is not None:
-        print(f"community cost: DP {res['cost']:.2f} DKK, C {res_C['cost']:.2f} DKK")
-        print("hour  p_t   x_t(DP)  x_t(C)   import DP  import C   cap")
-        for t in model.T:
-            print(f"{t:>4} {com.energy_price[t]:5.2f} {res['x'][t]:8.3f} {res_C['price'][t]:8.3f} "
-                  f"{res['P_imp'][t]:10.2f} {res_C['P_imp'][t]:9.2f} {cap[t]:6.2f}")
-        validate_dp(model, res, res_C)
-        check_C_prices(com, res_C, method=method, time_limit=time_limit)
-        pd.DataFrame({"hour": list(model.T), "p": com.energy_price, "x_DP": res["x"], "x_C": res_C["price"],
-                          "P_imp_DP": res["P_imp"], "P_imp_C": res_C["P_imp"], "cap": cap}
-                         ).to_csv(out / f"cap_only_{method}_{day}.csv", index=False)
-        if not skip_indifference:
-            print()
-            ind = indifferent_member_hours(com, res["x"])
-            summarize_indifference(model, res, ind, path=out / f"indifferent_{method}_{day}.csv")
-        print(f"manager: collects {res['collected']:.2f}, pays the DSO {res['paid']:.2f}, "
-              f"keeps {res['collected'] - res['paid']:.2f} DKK")
-        print(member_table(com, res, ir_costs).to_string(), "\n")
-        summary["1. cap only"] = res
-        previous = model
+    if res is None:
+        return None
+    print(f"=== Step 1: cap only ({method}), day {day} ===")
+    print(f"community cost: DP {res['cost']:.2f} DKK, C {res_C['cost']:.2f} DKK")
+    print("hour  p_t   x_t(DP)  x_t(C)   import DP  import C   cap")
+    for t in model.T:
+        print(f"{t:>4} {com.energy_price[t]:5.2f} {res['x'][t]:8.3f} {res_C['price'][t]:8.3f} "
+              f"{res['P_imp'][t]:10.2f} {res_C['P_imp'][t]:9.2f} {cap[t]:6.2f}")
+    validate_dp(model, res, res_C)
+    check_C_prices(com, res_C, method=method, time_limit=time_limit)
+    pd.DataFrame({"hour": list(model.T), "p": com.energy_price, "x_DP": res["x"], "x_C": res_C["price"],
+                  "P_imp_DP": res["P_imp"], "P_imp_C": res_C["P_imp"], "cap": cap}
+                 ).to_csv(out / f"cap_only_{tag}.csv", index=False)
+    if not skip_indifference:
+        print()
+        ind = indifferent_member_hours(com, res["x"])
+        summarize_indifference(model, res, ind, path=out / f"indifferent_{tag}.csv")
+    print(f"manager: collects {res['collected']:.2f}, pays the DSO {res['paid']:.2f}, "
+          f"keeps {res['collected'] - res['paid']:.2f} DKK")
+    table = member_table(com, res, bench)
+    print(table.to_string(), "\n")
+    table.to_csv(out / f"members_1_{tag}.csv")
+    steps = {"1. cap only": (model, res)}
 
-    # Budget balance, individual rationality, and per-member prices
-    experiments = {
+    # ---------------------------------------------------------------- steps 2 to 4, each started from the previous
+    # IR is solved in two stages (min sum w, then min cost): stage 1 tells whether IR is impossible or only slow.
+    options = {
         "2. + budget balance": dict(budget_balance=True),
-        "3. + budget balance + IR": dict(budget_balance=True, benchmark=ir_costs),
-        # Apply the same requirements with one price per member.
-        "4. per-member prices + BB + IR": dict(budget_balance=True, benchmark=ir_costs, discriminate=True),
+        "3. + IR, uniform price": dict(budget_balance=True, benchmark=bench, soft_ir=True),
+        "4. + IR, per-member prices": dict(budget_balance=True, benchmark=bench, soft_ir=True, discriminate=True),
     }
-    for name, options in experiments.items():
-        model, res = solve_experiment(com, name, method, time_limit, start=previous, **options)
-        if res is None and "benchmark" in options:
-            # hard IR infeasible (or no solution found): which members block, and how much would they need?
-            # Use the latest successful solve as a warm start, if available.
-            print(f"=== {name}, soft version: who blocks? ===")
-            model, res = solve_experiment(com, name + " (soft)", method, time_limit, start=previous,
-                                          soft_ir=True, **options)
-            name = name + " (soft)"
+    previous = model
+    for name, opt in options.items():
+        if name.startswith("3."):
+            model, res = solve_uniform_ir(com, name, method, time_limit, previous, bench)
+        else:
+            model, res = solve_experiment(com, name, method, time_limit, start=previous, **opt)
         if res is None:
             continue
         previous = model
-        print(f"=== Experiment {name} ===")
+        print(f"=== Step {name} ===")
         print(f"community cost: DP {res['cost']:.2f} DKK, C {res_C['cost']:.2f} DKK "
               f"(efficiency loss {res['cost'] - res_C['cost']:.2f} DKK)")
+        if "IR_verdict" in res:
+            print(f"stage 1: sum w = {res['w_star']:.3f} DKK, best bound {res['w_bound']:.3f} DKK "
+                  f"[{res['w_status']}] -> IR {res['IR_verdict']}")
         print("posted prices x_t:", np.round(res["x"], 3))
-        if options.get("discriminate"):
+        if opt.get("discriminate"):
             spread = np.max([res["x_member"][i] for i in res["x_member"]], axis=0) - \
                      np.min([res["x_member"][i] for i in res["x_member"]], axis=0)
             print("  (average over the members; largest difference between two members' prices per hour:",
@@ -593,23 +666,350 @@ def run(com, out, *, day="d1", method="bigM", time_limit=15, benchmark="I", skip
               f"keeps {res['collected'] - res['paid']:.2f} DKK")
         above = res["above"]
         print(f"import above the cap: {above.sum():.2f} kWh in hours {[int(t) for t in np.where(above > 1e-6)[0]]}, "
-              f"penalty {com.contract.penalty_DKK_per_kWh * above.sum():.2f} DKK")
+              f"penalty {com.contract.penalty_DKK_per_kWh * above.sum():.2f} DKK, peak {res['P_imp'].max():.2f} kW")
         validate_dp(model, res, res_C)
-        table = member_table(com, res, ir_costs)
+        table = member_table(com, res, bench)
         print(table.to_string())
         blockers = table[table["extra needed w [DKK]"] > 1e-4]
         if not blockers.empty:
-            print(f"BLOCKING members (pay more than alone even at the best prices): {list(blockers.index)}, "
-                  f"in total {blockers['extra needed w [DKK]'].sum():.2f} DKK would have to be given to them")
-        table.to_csv(out / f"members_{name.split('.')[0]}_{method}_{day}.csv")
+            print(f"BLOCKING members (pay more than their individual contract even at the best prices found): "
+                  f"{list(blockers.index)}, in total {blockers['extra needed w [DKK]'].sum():.2f} DKK would have to "
+                  f"be given to them")
         print()
-        summary[name] = res
+        table.to_csv(out / f"members_{name.split('.')[0]}_{tag}.csv")
+        steps[name] = (model, res)
 
-    # Compare experiments that returned a solution.
-    print(f"=== Summary (IR benchmark: M^{benchmark}) ===")
-    print(f"{'experiment':<40}{'cost':>9}{'loss vs C':>11}{'manager keeps':>15}{'members worse off':>19}")
-    for name, res in summary.items():
-        worse = sum(res["member_cost"][i] > ir_costs[i] + 1e-4 for i in ir_costs)
-        print(f"{name:<40}{res['cost']:>9.2f}{res['cost'] - res_C['cost']:>11.2f}"
-               f"{res['collected'] - res['paid']:>15.2f}{worse:>19}")
-    return summary
+    # ---------------------------------------------------------------- everything the report needs, saved
+    summary = pd.DataFrame([step_summary(n, r, res_C, bench, cap, cost_R) for n, (_, r) in steps.items()])
+    summary.to_csv(out / f"steps_summary_{tag}.csv", index=False)
+    pd.DataFrame({n: r["P_imp"] for n, (_, r) in steps.items()} | {"cap": cap, "C": res_C["P_imp"]}
+                 ).to_csv(out / f"steps_import_{tag}.csv", index_label="hour")
+    for n, (_, r) in steps.items():                                   # prices seen by every member, per step
+        pd.DataFrame(r["x_member"]).to_csv(out / f"prices_{n.split('.')[0]}_{tag}.csv", index_label="hour")
+    pd.DataFrame({"member": list(bench), "cost_I": list(bench.values()), "cost_R": [cost_R[i] for i in bench]}
+                 ).to_csv(out / f"benchmark_{tag}.csv", index=False)
+    print("=== Summary (IR benchmark: individual contracts, M^I) ===")
+    print(summary[["step", "status", "cost", "loss_vs_C", "manager_keeps", "worse_off", "worse_off_vs_R", "w_total", "w_bound",
+                   "IR_verdict", "exceedance_kWh", "peak_kW", "time_s"]].round(3).to_string(index=False))
+    plot_q2_base_case(com, out, tag, out / f"base_case_{tag}.png")
+    return steps
+
+
+# Sensitivity to the cap tightness
+
+SENSITIVITY_VALUES = (1.0, 1.1, 1.14, 1.2, 1.25, 1.3, 1.32, 1.34, 1.36, 1.4, 1.5, 1.7, 2.0)
+TOL = 1e-4
+
+
+def model_C_metrics(com, res_C):
+    """What the cap does in the central dispatch."""
+    cap = com.contract.capacity_limit_kW
+    beta = com.contract.tariff_discount_ratio
+    P_imp, P_exp, x = res_C["P_imp"], res_C["P_exp"], res_C["price"]
+    paid = res_C["cost_energy"] + res_C["cost_tariffs"] + res_C["cost_penalty"]   # manager -> DSO
+    collected = float(x @ (P_imp - P_exp))                                       # members -> manager at C's prices
+    import_price = np.asarray(com.energy_price) + (1 - beta) * com.import_tariff
+    capped = (P_imp >= cap - 1e-6) & (x > import_price + 1e-6)       # hours where gamma_t > 0
+    return {
+        # hours where the cap BINDS: the import is at the cap AND the cap has a price (gamma_t > 0). An hour
+        # that only touches the cap (import = cap, gamma_t = 0) is not counted.
+        "binding_hours": int(capped.sum()),
+        "binding_by_gamma": True,                                    # marks the definition above (see below)
+        "rent_C": collected - paid,                                  # congestion rent = sum_t gamma_t cap_t
+        "max_price_C": float(x.max()),                               # highest internal price
+        "max_step_C": float((x - import_price).max()),               # largest gamma_t (price above import price)
+        # steering gap = price of the tightest capped hour - price of the cheapest hour. It equals 2 c^L of the
+        # last slope class needed (4.0 = L4, 2.0 = L3, 1.0 = L2, 0.5 = L1); 0 when the cap binds nowhere.
+        "steer_gap_C": float(x[capped].max() - x.min()) if capped.any() else 0.0,
+    }
+
+
+def run_sweep_q2(com, values, method="bigM", time_limit=300):
+    """One row per value of f: model C's metrics and the four steps of Section 2.4, each started from the previous
+    one, with the IR benchmark recomputed for that cap."""
+    rows = []
+    for f in values:
+        com_f = with_cap_factor(com, f)
+        res_R = CommunityModel.R(com_f).solve()
+        res_C = CommunityModel.C(com_f).solve()
+        benchmark = ir_benchmark(com_f)                                # each member's IR benchmark, recomputed for f
+        row = {"f": f, "cap_kW": float(com_f.contract.capacity_limit_kW[0]),
+               "cost_R": res_R["cost"], "cost_C": res_C["cost"],
+               "contract_value": res_R["cost"] - res_C["cost"],       # > 0: the community as a whole gains
+               # > 0: the community beats the sum of its members' benchmarks (necessary for IR with BB)
+               "value_vs_best": sum(benchmark.values()) - res_C["cost"],
+               **model_C_metrics(com_f, res_C)}
+
+        # experiment 1: cap only (does DP still reproduce C?)
+        m1, r1 = solve_experiment(com_f, f"f={f} cap only", method, time_limit)
+        row["exp1_cost"] = r1["cost"] if r1 else np.nan
+        row["exp1_status"] = r1["status"] if r1 else "no solution"
+        # "same cost" up to the solver's tolerance (MIP gap 1e-4 of the cost)
+        row["exp1_reproduces_C"] = bool(r1 and abs(r1["cost"] - res_C["cost"]) <= max(1e-3, 2e-4 * res_C["cost"]))
+
+        # experiment 2: + budget balance (started from experiment 1)
+        m2, r2 = solve_experiment(com_f, f"f={f} + BB", method, time_limit, start=m1, budget_balance=True)
+        if r2:
+            row.update({"exp2_status": r2["status"], "exp2_gap": r2["mip_gap"],
+                        "exp2_loss": r2["cost"] - res_C["cost"],
+                        "exp2_worse_off": sum(r2["member_cost"][i] > benchmark[i] + TOL for i in benchmark)})
+        else:
+            row["exp2_status"] = "no solution"
+
+        # experiment 3: + IR, soft version only (started from experiment 2)
+        start = m2 if r2 else m1
+        m3, r3 = solve_uniform_ir(com_f, f"f={f} + BB + IR (soft)", method, time_limit, start, benchmark)
+        if r3:
+            w = r3["ir_slack"]
+            blockers = [i for i, v in w.items() if v > TOL]
+            row.update({"exp3_status": r3["status"], "exp3_gap": r3["mip_gap"],
+                        "exp3_w_status": r3["w_status"], "exp3_w_bound": r3["w_bound"],
+                        "exp3_verdict": r3["IR_verdict"],
+                        "exp3_loss": r3["cost"] - res_C["cost"],
+                        "exp3_blockers": len(blockers), "exp3_w_total": sum(w.values()),
+                        "exp3_blocker_list": " ".join(blockers),
+                        "IR_feasible": len(blockers) == 0})
+        else:
+            row["exp3_status"] = "no solution"
+
+        # experiment 4: the same requirements with one price per member (started from experiment 3)
+        m4, r4 = solve_experiment(com_f, f"f={f} per-member prices + BB + IR (soft)", method, time_limit,
+                                  start=m3 if r3 else start, budget_balance=True, benchmark=benchmark,
+                                  soft_ir=True, discriminate=True)
+        if r4:
+            w4 = r4["ir_slack"]
+            row.update({"exp4_status": r4["status"], "exp4_gap": r4["mip_gap"],
+                        "exp4_w_status": r4["w_status"], "exp4_w_bound": r4["w_bound"],
+                        "exp4_verdict": r4["IR_verdict"],
+                        "exp4_loss": r4["cost"] - res_C["cost"], "exp4_w_total": sum(w4.values()),
+                        "exp4_blocker_list": " ".join(i for i, v in w4.items() if v > TOL)})
+        else:
+            row["exp4_status"] = "no solution"
+        # BB + IR (soft) gives the prices the same freedom as BB alone, so it can never cost less: if it does,
+        # the BB run stopped at its time limit with a poor solution and must not be interpreted.
+        row["exp2_suboptimal"] = bool(row.get("exp3_loss", np.inf) < row.get("exp2_loss", -np.inf) - 1e-3)
+        rows.append(row)
+
+        print(f"f = {f:.2f}: value of the contract {row['contract_value']:7.2f} | binding hours "
+              f"{row['binding_hours']:2d} | rent {row['rent_C']:6.2f} | max price {row['max_price_C']:5.2f} | "
+              f"BB loss {row.get('exp2_loss', np.nan):5.2f} ({row.get('exp2_worse_off', '-')} worse off) "
+              f"[{row.get('exp2_status', '')}] | "
+              f"IR loss {row.get('exp3_loss', np.nan):5.2f}, blockers {row.get('exp3_blockers', '-')}"
+              f" ({row.get('exp3_blocker_list', '')}), w {row.get('exp3_w_total', np.nan):5.2f}"
+              f" (bound {row.get('exp3_w_bound', np.nan):5.2f}: {row.get('exp3_verdict', '')})"
+              f" | per-member prices: w {row.get('exp4_w_total', np.nan):5.2f}"
+              f" [{row.get('exp4_status', '')}]", flush=True)
+        if row["exp2_suboptimal"]:
+            print(f"   WARNING f = {f:.2f}: BB + IR costs less than BB alone, so the BB run is NOT optimal "
+                  f"(rerun this value with a longer --time-limit)", flush=True)
+    return pd.DataFrame(rows)
+
+# --- Regimes -----------------------------------------------------------------------------------------------------
+REGIMES = {
+    "I":   "community cannot beat the sum of its members' IR benchmarks: IR impossible with any prices",
+    "II":  "contract worth it, but one uniform price cannot share it: blockers",
+    "III": "BB + IR free: no blockers",
+}
+
+
+def regime(row):
+    """Regime of one value of f. I: C costs more than the sum of the members' IR benchmarks (their individual
+    contracts, M^I). III: the soft IR with a uniform price needs no slack (stage-1 verdict 'met').
+    II: in between."""
+    if row.get("value_vs_best", row["contract_value"]) < 0:
+        return "I"
+    if isinstance(row.get("exp3_verdict"), str) and row["exp3_verdict"]:
+        return "III" if row["exp3_verdict"] == "met" else "II"
+    return "III" if row.get("exp3_blockers", 1) == 0 else "II"
+
+
+def regime_boundaries(df):
+    """Values of f where the regime changes. I -> II: the break-even of the contract value (linear
+    interpolation, the group's Q1 break_even). II -> III: midpoint between the last value with blockers and the
+    first one without (blockers is a count, it cannot be interpolated; refine the grid to narrow it)."""
+    d = df.sort_values("f").reset_index(drop=True)
+    out = {}
+    for k in range(len(d) - 1):
+        a, b = d.loc[k, "regime"], d.loc[k + 1, "regime"]
+        if a != b:
+            if {a, b} == {"I", "II"} or {a, b} == {"I", "III"}:
+                col = "value_vs_best" if "value_vs_best" in d else "contract_value"
+                f0 = break_even(d.assign(model="C", contract_value=d[col]), "f", "C")
+            else:
+                f0 = 0.5 * (d.loc[k, "f"] + d.loc[k + 1, "f"])
+            out[f"{a}->{b}"] = (f0, d.loc[k, "f"], d.loc[k + 1, "f"])
+    return out
+
+
+def regime_table(df):
+    """Summary table grouped by regime (like A1's Table 7): the range of every metric within each regime."""
+    cols = {"value_vs_best": "Gain vs individual contracts [DKK]", "contract_value": "Gain vs no contract [DKK]", "binding_hours": "Binding hours (gamma > 0)",
+            "rent_C": "Congestion rent [DKK]", "steer_gap_C": "Steering gap [DKK/kWh]",
+            "exp3_loss": "Cost of BB + IR [DKK]", "exp3_w_total": "Total w [DKK]",       
+            "recovered_BB": "Value recovered with BB [%]", "recovered_IR": "Value recovered with BB + IR [%]",
+            "exp4_w_total": "Total w, per-member prices [DKK]",
+            "recovered_disc": "Value recovered, per-member prices [%]"}
+    def rng(s, fmt):
+        if s.isna().all():
+            return "-"
+        lo, hi = s.min(), s.max()
+        return fmt.format(lo) if abs(hi - lo) < 1e-9 else f"{fmt.format(lo)} - {fmt.format(hi)}"
+    table = {}
+    for r in ("I", "II", "III"):
+        d = df[df["regime"] == r]
+        if d.empty:
+            continue
+        col = {"f range [-]": rng(d["f"], "{:.2f}")}
+        for c, label in cols.items():
+            col[label] = rng(d[c], "{:.0f}" if c == "binding_hours" else "{:.1f}" if c.startswith("recovered")
+                             else "{:.2f}")
+        table[f"Regime {r}"] = col
+    return pd.DataFrame(table)
+
+
+def load_all_runs(folder):
+    """All sweeps saved so far (default and refined), one row per f. If a value was run twice, the most recent
+    file wins (e.g. a rerun with a longer time limit)."""
+    files = [p for p in [Path(folder) / "sensitivity_cap.csv"] if p.exists()]          # the first sweep
+    files = sorted(files + list(Path(folder).glob("sensitivity_cap_run*.csv")), key=lambda p: p.stat().st_mtime)
+    df = pd.concat([pd.read_csv(p) for p in files], ignore_index=True)
+    df["f"] = df["f"].round(4)
+    df["exp2_suboptimal"] = df["exp3_loss"] < df["exp2_loss"] - 1e-3                  # see run_sweep_q2
+    df = df.drop_duplicates("f", keep="last").sort_values("f").reset_index(drop=True)
+    exp4 = Path(folder) / "sensitivity_cap_exp4.csv"              # experiment 4 run on its own (--exp4-only)
+    if exp4.exists():
+        e4 = pd.read_csv(exp4)
+        e4["f"] = e4["f"].round(4)
+        df = df.drop(columns=[c for c in e4.columns if c != "f" and c in df]).merge(e4, on="f", how="left")
+    return df
+
+
+def loose_cap_check(com, values):
+    """From which f does the cap bind in no hour? Model C only (an LP, a few seconds per value).
+    The cap stops binding when it exceeds the peak import of model C without any cap, so the threshold is
+    f* = peak import without cap / (cap at f = 1)."""
+    rows = []
+    for f in values:
+        com_f = with_cap_factor(com, f)
+        res_C = CommunityModel.C(com_f).solve()
+        rows.append({"f": f, "cap_kW": float(com_f.contract.capacity_limit_kW[0]),
+                     "peak_import_kW": float(res_C["P_imp"].max()), "cost_C": res_C["cost"],
+                     **model_C_metrics(com_f, res_C)})
+    com_free = with_cap_factor(com, 100.0)                            # a cap that can never bind
+    peak = float(CommunityModel.C(com_free).solve()["P_imp"].max())
+    f_star = peak / float(with_cap_factor(com, 1.0).contract.capacity_limit_kW[0])
+    df = pd.DataFrame(rows)
+    print(df[["f", "cap_kW", "peak_import_kW", "binding_hours", "rent_C", "steer_gap_C"]].round(2).to_string(index=False))
+    print(f"Peak import of model C without a binding cap: {peak:.1f} kW -> the cap binds nowhere from f* = {f_star:.2f}")
+    return df, f_star
+
+
+def add_missing_C_metrics(df, com):
+    """Sweeps saved before a model-C metric was added: solve model C again for those values of f (LP, fast)."""
+    # missing: no steering gap yet, or binding hours counted with the old definition (import at the cap)
+    missing = pd.Series(True, index=df.index)
+    if "steer_gap_C" in df and "binding_by_gamma" in df:
+        missing = df["steer_gap_C"].isna() | df["binding_by_gamma"].isna()
+    for k in df.index[missing]:
+        com_f = with_cap_factor(com, df.loc[k, "f"])
+        for key, value in model_C_metrics(com_f, CommunityModel.C(com_f).solve()).items():
+            df.loc[k, key] = value
+    return df
+
+
+def price_steps(df):
+    """Values of f where the steering gap changes (the last slope class needed changes), as midpoints between
+    grid points, with a label such as 'L4 -> L3'."""
+    names = {4.0: "L4", 2.0: "L3", 1.0: "L2", 0.5: "L1"}
+    d = df.sort_values("f").reset_index(drop=True)
+    out = []
+    for k in range(len(d) - 1):
+        a, b = round(d.loc[k, "steer_gap_C"], 2), round(d.loc[k + 1, "steer_gap_C"], 2)
+        if a != b:
+            out.append((0.5 * (d.loc[k, "f"] + d.loc[k + 1, "f"]),
+                        f"{names.get(a, f'{a:g}')} $\\to$ {names.get(b, f'{b:g}')}"))
+    return out
+
+def report(df, out, f_max, com, base_f=1.3):
+    """Regimes, thresholds, table and figure from every sweep saved so far in `out`."""
+    df = add_missing_C_metrics(df[df["f"] <= f_max + 1e-9].copy(), com)
+    df["regime"] = df.apply(regime, axis=1)
+    # "how much of the community's value these prices can recover" (assignment): (C^R - C^DP) / (C^R - C^C).
+    # Only where it means something: the contract is worth something (regime II-III) and the run is proven
+    # optimal; for BB + IR, only where IR is met (no slack w).
+    worth = df["contract_value"] > 0
+    ok_bb = worth & (df["exp2_status"] == "OPTIMAL")
+    ok_ir = worth & (df["exp3_status"] == "OPTIMAL") & (df["exp3_w_total"] <= TOL)
+    df["recovered_BB"] = (100 * (1 - df["exp2_loss"] / df["contract_value"])).where(ok_bb)
+    df["recovered_IR"] = (100 * (1 - df["exp3_loss"] / df["contract_value"])).where(ok_ir)
+    if "exp4_w_total" not in df:                       # sweeps saved before experiment 4 existed
+        df["exp4_w_total"], df["exp4_loss"], df["exp4_status"] = np.nan, np.nan, "not run"
+    ok_disc = worth & (df["exp4_status"] == "OPTIMAL") & (df["exp4_w_total"] <= TOL)
+    df["recovered_disc"] = (100 * (1 - df["exp4_loss"] / df["contract_value"])).where(ok_disc)
+    # experiment 1 (cap only): does DP reproduce model C at every f?
+    if "exp1_reproduces_C" in df:
+        rep_C = df["exp1_reproduces_C"].astype(str).str.lower() == "true"
+        print("\nExperiment 1 (cap only) reproduces model C's cost: "
+              + ("at every f" if rep_C.all() else f"NOT at f = {df.loc[~rep_C, 'f'].tolist()}"))
+    print("\nRegimes:")
+    for r, text in REGIMES.items():
+        print(f"  {r:>3}: {text}: f = {list(df.loc[df['regime'] == r, 'f'])}")
+    for k, (f0, lo, hi) in regime_boundaries(df).items():
+        print(f"  boundary {k}: f = {f0:.3f} (between the grid points {lo:.2f} and {hi:.2f})")
+    for f0, label in price_steps(df):
+        print(f"  price step {label.replace(chr(36), '').replace(chr(92) + 'to', '->')}: f = {f0:.3f}")
+    bad = df.loc[df["exp2_suboptimal"].astype(bool), "f"].tolist()
+    if bad:
+        print(f"  BB runs beaten by BB + IR (not optimal, left out of the figure): f = {bad}")
+    table = regime_table(df)
+    print("\n" + table.to_string())
+    table.to_csv(out / "sensitivity_cap_regimes.csv")
+    df.to_csv(out / "sensitivity_cap_all.csv", index=False)
+    from src.plotting import plot_q2_sensitivity
+    plot_q2_sensitivity(df, out / "sensitivity_cap.png", base=base_f)          # the report figure
+    print(f"\nSaved {out}/sensitivity_cap_all.csv, sensitivity_cap_regimes.csv and sensitivity_cap.png/.pdf")
+
+
+# Entry point (main.py q2)
+
+def run(com, out, *, day="d1", method="bigM", time_limit=15, skip_indifference=False,
+        sensitivity=False, values=None, plot_only=False, loose_cap=None):
+    """Question 2, called by `python main.py q2 [options]`.
+
+    default        the four steps on the base case
+    sensitivity    the sweep of the cap factor over `values` (default SENSITIVITY_VALUES), then the
+                   regimes, table and the figure from every sweep saved in results/q2/sensitivity/
+    plot_only      Figures again from the saved CSVs, no solve
+    loose_cap      model C alone at these cap factors: where the cap stops binding (no MILP)
+    time_limit     seconds per MILP solve (per stage for the soft IR); the report uses 600 (base case) and 300 (sweep)
+    """
+    from src.plotting import plot_q2_base_case
+
+    out = Path(out)
+    sens = out / "sensitivity"                       # the sweep's own folder: never mixed with older runs in results/q2/
+    out.mkdir(parents=True, exist_ok=True)
+    sens.mkdir(parents=True, exist_ok=True)
+    tag = f"{method}_{day}"
+    if loose_cap:
+        df_loose, _ = loose_cap_check(com, [float(v) for v in loose_cap])
+        df_loose.to_csv(sens / "sensitivity_cap_loose.csv", index=False)
+        print(f"Saved {sens}/sensitivity_cap_loose.csv")
+        return df_loose
+    if plot_only:
+        if (out / f"cap_only_{tag}.csv").exists():
+            plot_q2_base_case(com, out, tag, out / f"base_case_{tag}.png")
+        if any(sens.glob("sensitivity_cap_run*.csv")):            # a sweep has been saved
+            report(load_all_runs(sens), sens, 2.0, com)
+        return None
+    if sensitivity:
+        values = [float(v) for v in values] if values else list(SENSITIVITY_VALUES)
+        print(f"Sweep of the cap factor f over {values} ({method}, {time_limit:g} s per solve, IR benchmark M^I)")
+        df = run_sweep_q2(com, values, method=method, time_limit=time_limit)
+        name = ("sensitivity_cap_run" if tuple(values) == SENSITIVITY_VALUES
+                else "sensitivity_cap_run_" + "_".join(f"{v:g}" for v in values))
+        df.to_csv(sens / f"{name}.csv", index=False)
+        print(f"Saved {sens}/{name}.csv")
+        report(load_all_runs(sens), sens, 2.0, com)
+        return df
+    return run_base_case(com, out, day=day, method=method, time_limit=time_limit,
+                         skip_indifference=skip_indifference)

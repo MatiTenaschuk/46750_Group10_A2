@@ -2,7 +2,9 @@
 
     python main.py
     python main.py q1 --sensitivity --settlement
-    python main.py q2 --benchmark I --time-limit 60
+    python main.py q2 --time-limit 600
+    python main.py q2 --sensitivity --time-limit 300
+    python main.py q2 --plot-only
     python main.py q3 --part 1
     python main.py q3 --part 2
     python main.py q3
@@ -27,13 +29,15 @@ def main(argv=None) -> None:
                     help="seconds per pricing solve (Q2 defaults to 15, Q3 has no default limit)")
 
     q1 = ap.add_argument_group("Question 1")
-    q1.add_argument("--sensitivity", action="store_true", help="vary the discount and the capacity limit")
+    q1.add_argument("--sensitivity", action="store_true", help="Q1: vary the discount and the capacity limit; Q2: sweep the cap factor")
     q1.add_argument("--settlement", action="store_true", help="calculate member settlements at the internal price")
 
     q2 = ap.add_argument_group("Question 2")
     q2.add_argument("--method", choices=("bigM", "SOS1"), help="complementarity formulation (default: bigM)")
-    q2.add_argument("--benchmark", choices=("I", "R"), help="individual rationality benchmark (default: I)")
     q2.add_argument("--skip-indifference", action="store_true", help="skip the member indifference analysis")
+    q2.add_argument("--values", type=float, nargs="+", help="cap factors f of the Q2 sweep (with --sensitivity)")
+    q2.add_argument("--plot-only", action="store_true", help="redraw the Q2 figures from the saved results, no solve")
+    q2.add_argument("--loose-cap", type=float, nargs="+", help="cap factors f at which only model C is solved")
 
     q3 = ap.add_argument_group("Question 3")
     q3.add_argument("--part", choices=("1", "2", "all"), help="fixed prices (1), stochastic pricing (2), or both (default)")
@@ -61,11 +65,11 @@ def main(argv=None) -> None:
     members = options.pop("members", False)
     demo = options.pop("demo", False)
     q1_only = {"sensitivity", "settlement"}
-    q2_only = {"method", "benchmark", "skip_indifference"}
+    q2_only = {"method", "skip_indifference", "values", "plot_only", "loose_cap"}
     if question == "q3":
         invalid = options.keys() & (q1_only | q2_only)
     else:
-        allowed = {"q1": q1_only, "q2": q2_only | {"time_limit"}}.get(question, set())
+        allowed = {"q1": q1_only, "q2": q2_only | {"time_limit", "sensitivity"}}.get(question, set())
         invalid = options.keys() - allowed
     if invalid:
         flags = ", ".join("--" + key.replace("_", "-") for key in sorted(invalid))
