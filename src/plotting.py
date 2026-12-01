@@ -463,3 +463,162 @@ def plot_Q3_part1_results(profile_results, slope_results, nominal_report, folder
             plt.close(fig)
             plt.close(fig2)
     return paths
+
+Q2_STEP_STYLE = {1: (r"$\mathcal{M}^{DP}$ (cap only)", "#b8b8b8"), 2: (r"$\mathcal{M}^{DP,BB}$", "#4d4d4d"),
+              3: (r"$\mathcal{M}^{DP,BB,IR}$ (uniform price)", "#e8692a"), 4: (r"$\mathcal{M}^{DP,BB,IR,IP}$ (per-member prices)", "#1baf7a")}
+
+
+def plot_q2_base_case(com, folder, tag, path):
+    """Figure of the report (Question 2, base case), drawn from the CSVs saved by Question2.run_base_case.
+    (a) posted prices of M^DP (cap only) against the internal prices of M^C and the cost of a kWh at the meter;
+    (b) gain of every member against its IR benchmark, B_i - C_i^DP, in the four models.
+    com : CommunityData;  folder : results/q2;  tag : "<method>_<day>";  path : .png file (a .pdf is saved too)"""
+    import pandas as pd
+
+    style = {"font.size": 11, "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#4d4d4d",
+             "xtick.color": "#4d4d4d", "ytick.color": "#4d4d4d", "axes.labelcolor": "#4d4d4d"}
+    cap_only = pd.read_csv(folder / f"cap_only_{tag}.csv")
+    steps = {k: pd.read_csv(folder / f"members_{k}_{tag}.csv", index_col=0) for k in Q2_STEP_STYLE
+             if (folder / f"members_{k}_{tag}.csv").exists()}
+    beta = com.contract.tariff_discount_ratio
+    meter = cap_only["p"] + (1 - beta) * com.import_tariff               # cost of one more kWh at the meter
+    with plt.rc_context(style):
+        fig, (a, b) = plt.subplots(2, 1, figsize=(12, 7.6), gridspec_kw={"height_ratios": [1, 1.15]})
+        h = cap_only["hour"]
+        binding = cap_only["P_imp_C"] >= cap_only["cap"] - 1e-6
+        for t in h[binding]:
+            a.axvspan(t - .5, t + .5, color="#eef1f6", lw=0, zorder=0)
+        a.step(h, meter, where="mid", color="#4d4d4d", ls=":", lw=1.8, label=r"cost of a kWh at the meter, $p_t+(1-\beta)\tau^{imp}$")
+        a.step(h, cap_only["x_C"], where="mid", color="#1baf7a", lw=3.2, alpha=.55, label=r"internal price of $\mathcal{M}^C$, $\lambda_t$")
+        a.step(h, cap_only["x_DP"], where="mid", color="#0b0b0b", lw=1.6, label=r"posted price $x_t$ of $\mathcal{M}^{DP}$ (cap only)")
+        a.set_xlim(-.5, 23.5); a.set_xticks(range(0, 24, 2))
+        a.set_xlabel("Hour"); a.set_ylabel("DKK/kWh")
+        a.grid(axis="y", color="#e4e4e4"); a.set_axisbelow(True)
+        a.set_title(r"(a) Where a price steers a member, it is the price of $\mathcal{M}^C$; elsewhere it is free",
+                    fontsize=12, loc="left")
+        a.legend(frameon=False, fontsize=9.5, loc="upper right")
+        a.text(0, 5.2, "shaded: the cap binds", fontsize=9.5, color="#4d4d4d")
+        if steps:
+            members = list(next(iter(steps.values())).index)
+            x = np.arange(len(members)); width = 0.8 / len(steps)
+            for n, (k, d) in enumerate(steps.items()):
+                label, color = Q2_STEP_STYLE[k]
+                b.bar(x - 0.4 + width * (n + .5), d.loc[members, "gain [DKK]"], width, color=color, label=label)
+            for g in range(1, 4):
+                b.axvline(4 * g - .5, color="#cccccc", lw=1)
+            for g, c in enumerate(["L1", "L2", "L3", "L4"]):
+                b.text(4 * g + 1.5, 1.02, c, transform=b.get_xaxis_transform(), ha="center", color="#4d4d4d")
+            b.axhline(0, color="#0b0b0b", lw=1)
+            b.set_xticks(x, members, rotation=45, ha="right"); b.set_xlim(-.6, len(members) - .4)
+            b.set_ylabel(r"Gain vs individual contract, $C^I_i - C_i$ [DKK]")
+            b.grid(axis="y", color="#e4e4e4"); b.set_axisbelow(True)
+            b.set_title("(b) Gain of each member against its individual contract, in the four models",
+                        fontsize=12, loc="left", pad=18)
+            b.legend(frameon=False, fontsize=9.5, ncol=4, loc="upper center", bbox_to_anchor=(0.5, -0.24))
+        fig.tight_layout()
+        fig.savefig(path, dpi=200, bbox_inches="tight")
+        fig.savefig(Path(path).with_suffix(".pdf"), bbox_inches="tight")
+        plt.close(fig)
+    print(f"Saved {path} and .pdf")
+
+
+Q2_GREEN, Q2_ORANGE, Q2_GREY, Q2_INK = "#1baf7a", "#e8692a", "#4d4d4d", "#0b0b0b"
+Q2_SHADE = {"I": "#f6e0d8", "II": "#fbf0d9", "III": "#e2f2ea"}
+Q2_FIG_STYLE = {"font.size": 11, "axes.spines.top": False, "axes.spines.right": False,
+                     "axes.edgecolor": Q2_GREY, "xtick.color": Q2_GREY, "ytick.color": Q2_GREY,
+                     "axes.labelcolor": Q2_GREY}
+
+
+
+def _crossing(f, y):
+    """First f where y goes from < 0 to >= 0 (linear interpolation). If y is never negative, the left edge
+    (no regime I); if it never becomes >= 0, the right edge."""
+    if y[0] >= 0:
+        return f[0] - .02
+    for k in range(len(f) - 1):
+        if y[k] < 0 <= y[k + 1]:
+            return f[k] - y[k] * (f[k + 1] - f[k]) / (y[k + 1] - y[k])
+    return f[-1] + .02
+
+
+def _first_met(f, met, start):
+    """Boundary II/III: midway between the last f where IR is not met and the first where it is (from then on).
+    If IR is met everywhere, `start` (no regime II); if never, the right edge (no regime III)."""
+    if not met.any():
+        return f[-1] + .02
+    k = len(met) - np.argmax(~met[::-1]) if not met.all() else 0     # first index after the last 'not met'
+    if k >= len(met):
+        return f[-1] + .02
+    return max(start, 0.5 * (f[k - 1] + f[k])) if k > 0 else start
+
+
+def plot_q2_sensitivity(d, path, base=1.3):
+    """Figure of the report (Question 2, sensitivity to the cap), drawn from the saved sweep (no solve).
+    (a) money missing for IR with budget balance: uniform price (best found and proven bound) and per-member prices;
+    (b) what there is to share: the community's gain against the IR benchmarks and against no contract, and the
+    congestion rent of M^C. d : the table of Question2.report;  path : .png file"""
+    with plt.rc_context(Q2_FIG_STYLE):
+        _sensitivity_figure(d, path, base)
+
+
+def _sensitivity_figure(d, path, base):
+    d = d.sort_values("f").reset_index(drop=True)
+    f = d["f"].to_numpy()
+    f12 = _crossing(f, d["value_vs_best"].to_numpy())                       # regime I -> II
+    met = d["exp3_verdict"].eq("met").to_numpy()
+    f23 = _first_met(f, met, f12)                                         # regime II -> III
+    step = d.loc[d["steer_gap_C"].diff() < 0, "f"]                        # f where the L4 -> L3 step is first seen
+    f_step = 0.5 * (f[d.index[d["f"] == step.iloc[0]][0] - 1] + step.iloc[0]) if len(step) else np.nan
+    spans = [(lo, hi, r) for lo, hi, r in [(f[0] - .02, f12, "I"), (f12, f23, "II"), (f23, f[-1] + .02, "III")]
+             if hi > lo]                                                  # a regime that does not occur is not drawn
+
+    fig, (a, b) = plt.subplots(1, 2, figsize=(12, 4.6))
+    for ax in (a, b):
+        for lo, hi, r in spans:
+            ax.axvspan(lo, hi, color=Q2_SHADE[r], lw=0, zorder=0)
+        ax.axvline(base, color=Q2_GREY, ls=":", lw=1.2)
+        ax.axhline(0, color=Q2_INK, lw=1)
+        ax.grid(axis="y", color="#e4e4e4"); ax.set_axisbelow(True)
+        ax.set_xlim(f[0] - .02, f[-1] + .02)
+        ax.set_xlabel(r"Cap factor $f$ (cap $= f\,E^R/24$)")
+
+    # (a) money missing for IR
+    upper = d["exp3_w_total"].to_numpy()                  # best uniform-price solution found
+    lower = d["exp3_w_bound"].fillna(0).to_numpy()        # proven lower bound
+    a.fill_between(f, lower, upper, color=Q2_GREY, alpha=.18, lw=0,
+                   label=r"uniform price ($\mathcal{M}^{DP,BB,IR}$): range not settled")
+    a.plot(f, upper, color=Q2_GREY, lw=1.5, ls="--", label="uniform price: best found")
+    a.plot(f, d["exp4_w_total"], color=Q2_GREEN, lw=2.6, label=r"per-member prices ($\mathcal{M}^{DP,BB,IR,IP}$)")
+    a.plot(f, lower, color=Q2_GREY, lw=1.6, ls=(0, (1, 1.5)),
+           label="uniform price: proven bound")
+    top = max(1.0, np.nanmax(upper)) * 1.25                                 # room above the curves for the labels
+    a.set_ylim(-0.11 * top, top)
+    if not np.isnan(f_step):
+        a.axvline(f_step, color=Q2_INK, ls="--", lw=1)
+        a.text(f_step + .01, 0.86, "L4 no longer\nhas to move", fontsize=10, color=Q2_INK, va="top",
+               transform=a.get_xaxis_transform())
+    for lo, hi, r in spans:
+        a.text(0.5 * (max(lo, f[0]) + min(hi, f[-1])), 0.94, r, ha="center", fontsize=12, color=Q2_GREY,
+               fontweight="bold", transform=a.get_xaxis_transform())
+    a.text(base - .01, 0.03, "base case", ha="right", fontsize=9.5, color=Q2_GREY, transform=a.get_xaxis_transform())
+    a.set_ylabel(r"Money missing for IR, $\sum_i w_i$ [DKK]")
+    a.set_title("(a) Money missing for IR with budget balance", fontsize=12, loc="left")
+    a.legend(frameon=False, fontsize=9.3, loc="center right", bbox_to_anchor=(1.0, 0.42))
+
+    # (b) what there is to share
+    b.plot(f, d["value_vs_best"], color=Q2_GREEN, lw=2.6, label=r"community gain vs individual contracts, $\sum_i C^I_i - C^C$")
+    b.plot(f, d["contract_value"], color=Q2_GREEN, lw=1.5, ls="--", label=r"community gain vs no contract, $C^R - C^C$")
+    b.plot(f, d["rent_C"], color=Q2_GREY, lw=2, ls=":", label=r"congestion rent of $\mathcal{M}^C$")
+    if not np.isnan(f_step):
+        b.axvline(f_step, color=Q2_INK, ls="--", lw=1)
+        b.text(f_step + .01, 0.62, "price gap\n4 → 2 DKK/kWh", fontsize=10, color=Q2_INK, va="top",
+               transform=b.get_xaxis_transform())
+    b.set_ylabel("DKK per day")
+    b.set_title("(b) The gain to share and the rent to hand back", fontsize=12, loc="left")
+    b.legend(frameon=False, fontsize=9.3, loc="upper right", bbox_to_anchor=(1.0, 0.99))
+    fig.tight_layout()
+    fig.savefig(path, dpi=200, bbox_inches="tight")
+    fig.savefig(Path(path).with_suffix(".pdf"), bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved {path}  (regimes drawn: {[r for _, _, r in spans]}; I/II at f = {f12:.3f}, II/III at f = {f23:.2f}, "
+          f"L4->L3 at {f_step:.2f}; f outside the swept range means that regime does not occur)")
