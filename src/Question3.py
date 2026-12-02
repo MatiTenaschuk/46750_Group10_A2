@@ -351,7 +351,7 @@ def scenario_inputs(com):
     return app, raw["params"], rules, spec
 
 
-def run_part1(com, folder, n_draws=5, time_limit=None, verbose=False):
+def run_part1(com, folder, n_draws=15, time_limit=None, verbose=False):
     """Evaluate the Q2 prices on separate profile and disutility samples."""
     prices, nominal_report = reproduce_question2(com, time_limit, verbose)
     nominal = nominal_report["scenarios"][0]

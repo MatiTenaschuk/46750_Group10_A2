@@ -1,0 +1,104 @@
+{
+  "scenario_generation_seconds": 0.08837260003201663,
+  "nominal_preparation": {
+    "preparation_seconds": 0.001687800046056509,
+    "outside_option_seconds": 0.13119690003804862
+  },
+  "deterministic_solver": {
+    "status": 2,
+    "optimal": true,
+    "runtime_seconds": 1.5789999961853027,
+    "build_seconds": 0.214462700067088,
+    "variables": 10920,
+    "constraints": 7841,
+    "sos1": 3912,
+    "binary_variables": 0,
+    "indicator_constraints": 0,
+    "objective_bound_DKK": 372.16243447368436,
+    "incumbent_DKK": 372.16243447368413,
+    "mip_gap": 0.0
+  },
+  "risk_settings": {
+    "confidence": 0.9,
+    "cvar_weight": 0.5,
+    "violation_probability": 0.1,
+    "deficit_limit_DKK": 1.0,
+    "ir_loss_limit_DKK": 1.0
+  },
+  "nominal_variants": {
+    "SDP": {
+      "solver": {
+        "status": 2,
+        "optimal": true,
+        "runtime_seconds": 1.4110000133514404,
+        "build_seconds": 0.27660280000418425,
+        "variables": 10920,
+        "constraints": 7841,
+        "sos1": 3912,
+        "binary_variables": 0,
+        "indicator_constraints": 0,
+        "objective_bound_DKK": 372.16243447368436,
+        "incumbent_DKK": 372.16243447368413,
+        "mip_gap": 0.0
+      },
+      "validation": "passed"
+    },
+    "CVaR": {
+      "solver": {
+        "status": 2,
+        "optimal": true,
+        "runtime_seconds": 1.4470000267028809,
+        "build_seconds": 0.23764130007475615,
+        "variables": 10922,
+        "constraints": 7842,
+        "sos1": 3912,
+        "binary_variables": 0,
+        "indicator_constraints": 0,
+        "objective_bound_DKK": 372.16243447368436,
+        "incumbent_DKK": 372.16243447368413,
+        "mip_gap": 0.0
+      },
+      "validation": "passed"
+    },
+    "CVaR+CC": {
+      "solver": {
+        "status": 2,
+        "optimal": true,
+        "runtime_seconds": 1.4059998989105225,
+        "build_seconds": 0.27740980009548366,
+        "variables": 10923,
+        "constraints": 7843,
+        "sos1": 3912,
+        "binary_variables": 1,
+        "indicator_constraints": 17,
+        "objective_bound_DKK": 372.16243447368436,
+        "incumbent_DKK": 372.16243447368413,
+        "mip_gap": 0.0
+      },
+      "validation": "passed"
+    }
+  },
+  "nominal_stochastic_solver": {
+    "status": 2,
+    "optimal": true,
+    "runtime_seconds": 1.4110000133514404,
+    "build_seconds": 0.27660280000418425,
+    "variables": 10920,
+    "constraints": 7841,
+    "sos1": 3912,
+    "binary_variables": 0,
+    "indicator_constraints": 0,
+    "objective_bound_DKK": 372.16243447368436,
+    "incumbent_DKK": 372.16243447368413,
+    "mip_gap": 0.0
+  },
+  "nominal_validation": "passed",
+  "train_preparation": {
+    "preparation_seconds": 0.02567749936133623,
+    "outside_option_seconds": 1.5214994004927576
+  },
+  "test_preparation": {
+    "preparation_seconds": 0.28704179963096976,
+    "outside_option_seconds": 14.558575498871505
+  }
+}

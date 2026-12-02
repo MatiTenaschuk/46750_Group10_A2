@@ -1,0 +1,2 @@
+scenario_id,probability,cost_DKK,energy_DKK,tariffs_DKK,penalty_DKK,own_cost_DKK,meter_bill_DKK,balance_DKK,BB_gap_DKK,BB_violated,deficit_DKK,deficit,IR_any_violated,IR_total_violation_DKK,exceedance_kWh,cap_exceeded,cap_hour_frequency,cap_max_hourly_exceedance_kWh
+nominal,1.0,372.16243447368436,154.29526368421054,24.704886578947367,2.3092638912203256e-13,193.16228421052622,179.00015026315813,6.00000277017898e-07,6.00000277017898e-07,False,0.0,False,False,3.000000567965344e-07,2.3092638912203256e-14,False,0.0,7.105427357601002e-15

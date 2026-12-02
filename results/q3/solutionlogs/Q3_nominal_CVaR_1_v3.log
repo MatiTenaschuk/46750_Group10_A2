@@ -1,0 +1,55 @@
+
+Gurobi 13.0.3 (win64) logging started Wed Dec  2 08:35:09 2026
+
+Set parameter LogFile to value "C:\Users\ntino\Desktop\46750_Optimization\46750_Group10_A2\results\q3\solutionlogs\Q3_nominal_CVaR_1_v3.log"
+Set parameter DisplayInterval to value 1
+Set parameter SolFiles to value "C:\Users\ntino\Desktop\46750_Optimization\46750_Group10_A2\results\q3\solutionlogs\Q3_nominal_CVaR_1_v3_incumbent"
+Set parameter PreSOS1BigM to value 0
+Set parameter FeasibilityTol to value 1e-06
+Set parameter MIPGap to value 0.001
+Gurobi Optimizer version 13.0.3 build v13.0.3rc0 (win64 - Windows 11+.0 (26300.2))
+
+CPU model: AMD Ryzen 7 7735HS with Radeon Graphics, instruction set [SSE2|AVX|AVX2]
+Thread count: 8 physical cores, 16 logical processors, using up to 16 threads
+
+Non-default parameters:
+MIPGap  0.001
+DisplayInterval  1
+LogToConsole  0
+PreSOS1BigM  0
+
+Optimize a model with 7842 rows, 10922 columns and 25210 nonzeros (Min)
+Model fingerprint: 0x0eab8b50
+Model has 1034 linear objective coefficients
+Model has 3912 SOS constraints
+Variable types: 10922 continuous, 0 integer (0 binary)
+Coefficient statistics:
+  Matrix range     [5e-02, 2e+01]
+  Objective range  [1e-01, 6e+00]
+  Bounds range     [8e-01, 2e+00]
+  RHS range        [5e-02, 5e+01]
+
+Presolve removed 5011 rows and 4702 columns
+Presolve time: 0.02s
+Presolved: 2831 rows, 6220 columns, 13978 nonzeros
+Presolved model has 3022 SOS constraint(s)
+Variable types: 6220 continuous, 0 integer (0 binary)
+
+Root relaxation: objective 3.721624e+02, 1984 iterations, 0.02 seconds (0.04 work units)
+
+    Nodes    |    Current Node    |     Objective Bounds      |     Work
+ Expl Unexpl |  Obj  Depth IntInf | Incumbent    BestBd   Gap | It/Node Time
+
+     0     0  372.16243    0  243          -  372.16243      -     -    0s
+     0     0  372.16243    0  243          -  372.16243      -     -    0s
+     0     2  372.16243    0  243          -  372.16243      -     -    0s
+  4753  5215  372.16243  308   73          -  372.16243      -   6.7    1s
+* 7010   941             451     372.1624345  372.16243  0.00%   6.3    1s
+
+Explored 7304 nodes (47244 simplex iterations) in 1.45 seconds (1.58 work units)
+Thread count was 16 (of 16 available processors)
+
+Solution count 1: 372.162 
+
+Optimal solution found (tolerance 1.00e-03)
+Best objective 3.721624344737e+02, best bound 3.721624344737e+02, gap 0.0000%

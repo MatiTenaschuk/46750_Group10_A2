@@ -622,3 +622,173 @@ def _sensitivity_figure(d, path, base):
     plt.close(fig)
     print(f"Saved {path}  (regimes drawn: {[r for _, _, r in spans]}; I/II at f = {f12:.3f}, II/III at f = {f23:.2f}, "
           f"L4->L3 at {f_step:.2f}; f outside the swept range means that regime does not occur)")
+    
+def plot_Q3_part2_results(results_dir="results/q3", folder=None):
+    """Export the main Q3 Part 2 figures from the saved results.
+
+    Append this function to src/plotting.py. It reads study.json and the
+    available scenario-level test reports, then returns the PDF paths.
+    By default the PDFs go into the figures subfolder of results_dir.
+    Missing optional test results are skipped.
+    """
+    import json
+    from pathlib import Path
+    import warnings
+
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from matplotlib.ticker import ScalarFormatter
+
+    results_dir = Path(results_dir)
+    folder = Path(folder) if folder is not None else results_dir / "figures"
+    study_path = results_dir / "study.json"
+    if not study_path.is_file():
+        raise FileNotFoundError(f"Q3 results not found at {study_path}. Run Q3 Part 2 first or pass --output.")
+    study = json.loads(study_path.read_text(encoding="utf-8"))
+    runs = {int(key[1:]): value for key, value in study.items() if key.startswith("n") and key[1:].isdigit()}
+    sizes = sorted(runs)
+    risk = study["risk_settings"]
+    models = ("SDP", "CVaR", "CVaR+CC")
+    colors = ("#475569", "#a34c17", "#007570")
+    markers = ("o", "s", "D")
+    fitted = np.full((len(sizes), len(models), 4), np.nan)
+    test_cc = np.full(len(sizes), np.nan)
+    for i, size in enumerate(sizes):
+        run = runs[size]
+        for j, model in enumerate(models):
+            fit = run.get(f"{model} fit")
+            if fit is not None:
+                minutes = run["variant_solvers"][model]["runtime_seconds"] / 60
+                fitted[i, j] = (
+                    fit["mean_cost_DKK"],
+                    fit["risk_cvar_cost_DKK"],
+                    100 * fit["joint_violation_frequency"],
+                    minutes if minutes > 0 else np.nan,
+                )
+        test = run.get("CVaR+CC test")
+        if test is not None:
+            test_cc[i] = 100 * test["joint_violation_frequency"]
+    if not np.isfinite(fitted).any():
+        raise ValueError(f"No completed Q3 model fits found in {study_path}.")
+
+    folder.mkdir(parents=True, exist_ok=True)
+    files = []
+
+    def save(fig, filename):
+        path = folder / filename
+        try:
+            fig.savefig(path, facecolor="white", bbox_inches="tight")
+        finally:
+            plt.close(fig)
+        files.append(path)
+
+    def tidy(ax, title, *, rate=False):
+        ax.set_title(title, loc="left")
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.set_axisbelow(True)
+        ax.grid(axis="y", color="#e2e8ec")
+        if rate:
+            ax.set(ylim=(-5, 105), yticks=range(0, 101, 25))
+
+    def rate_lines(ax, x, fit, test):
+        ax.plot(x, fit, "-o", color=colors[0], label="Optimized training schedules")
+        ax.plot(x, test, "-D", color=colors[2], label="Unseen test scenarios")
+        ax.set_ylabel("Joint violation rate (%)")
+
+    def settlement_rates(report):
+        rows = sorted(report["scenarios"], key=lambda row: row["scenario_id"])
+        scenarios = [(row["scenario_id"], row["probability"]) for row in rows]
+        tol = report["tolerance"]
+        events = [
+            (
+                row["joint_settlement_violation"],
+                max(member["IR_gap_DKK"] for member in row["members"].values()) - risk["ir_loss_limit_DKK"] > tol,
+                -row["balance_DKK"] - risk["deficit_limit_DKK"] > tol,
+            )
+            for row in rows
+        ]
+        weights = [row["probability"] for row in rows]
+        return scenarios, 100 * np.average(events, axis=0, weights=weights)
+
+    allowance = 100 * risk["violation_probability"]
+    with plt.rc_context({"font.family": "DejaVu Serif", "font.size": 9, "pdf.fonttype": 42}):
+        fig, axes = plt.subplots(2, 2, figsize=(7.4, 4.9), layout="constrained")
+        titles = (
+            "A  Fitted mean community cost (DKK)",
+            f"B  Fitted CVaR at {100 * risk['confidence']:g}% (DKK)",
+            "C  Fitted joint settlement violations (%)",
+            "D  Solve time (min, log scale)",
+        )
+        for metric, ax in enumerate(axes.flat):
+            tidy(ax, titles[metric], rate=metric == 2)
+            for j, model in enumerate(models):
+                ax.plot(sizes, fitted[:, j, metric], color=colors[j], marker=markers[j],
+                        fillstyle="none", markersize=7 - j, linewidth=1.3, label=model)
+            ax.set_xticks(sizes)
+        axes[0, 0].legend(frameon=False, loc="best")
+        axes[1, 0].axhline(allowance, color="#526371", linestyle=":", label="CVaR+CC allowance")
+        axes[1, 0].legend(handles=[axes[1, 0].lines[-1]], frameon=False, loc="center")
+        axes[1, 1].set_yscale("log")
+        axes[1, 1].yaxis.set_major_formatter(ScalarFormatter())
+        fig.supxlabel("Number of training scenarios, N")
+        save(fig, "Q3_Training_Performance.pdf")
+
+        if np.isfinite(test_cc).any():
+            sweeps = []
+            for size in sizes:
+                run = runs[size]
+                variants = run.get("variant_solvers", {})
+                sweep = []
+                for name, solver in variants.items():
+                    if not name.startswith("CC_epsilon_") or f"{name} test" not in run or f"{name} fit" not in run:
+                        continue
+                    sweep.append((solver["risk_settings"]["violation_probability"],
+                                  run[f"{name} fit"]["joint_violation_frequency"],
+                                  run[f"{name} test"]["joint_violation_frequency"]))
+                if sweep:
+                    if "CVaR+CC fit" in run and "CVaR+CC test" in run:
+                        sweep.append((risk["violation_probability"],
+                                      run["CVaR+CC fit"]["joint_violation_frequency"],
+                                      run["CVaR+CC test"]["joint_violation_frequency"]))
+                    sweeps.append((size, 100 * np.asarray(sorted(sweep))))
+            panels = 2 if sweeps else 1
+            fig, axes = plt.subplots(1, panels, figsize=(3.8 * panels, 3.1), squeeze=False, layout="constrained")
+            ax = axes[0, 0]
+            tidy(ax, f"Training size at {allowance:g}% allowance", rate=True)
+            rate_lines(ax, sizes, fitted[:, 2, 2], test_cc)
+            ax.axhline(allowance, linestyle=":", color="#526371", label="Training allowance")
+            ax.set(xticks=sizes, xlabel="Number of training scenarios, N")
+            ax.legend(frameon=False, fontsize=8)
+            if sweeps:
+                sensitivity_size, sweep = sweeps[0]
+                ax = axes[0, 1]
+                tidy(ax, f"Allowance sensitivity at N = {sensitivity_size}", rate=True)
+                rate_lines(ax, sweep[:, 0], sweep[:, 1], sweep[:, 2])
+                ax.plot(sweep[:, 0], sweep[:, 0], ":", color="#526371")
+                ax.set(xticks=sweep[:, 0], xlabel="Allowed training violations (%)")
+            save(fig, "Q3_Chance_Constraint_Generalization.pdf")
+
+        for size in reversed(sizes):
+            if not all(f"{model} test" in runs[size] for model in models[1:]):
+                continue
+            paths = [results_dir / f"n{size}_{tag}_test.json" for tag in ("cvar", "cvar_cc")]
+            if not all(path.is_file() for path in paths):
+                continue
+            first, second = [settlement_rates(json.loads(path.read_text(encoding="utf-8"))) for path in paths]
+            if first[0] != second[0]:
+                warnings.warn(f"CVaR and CVaR+CC use different test scenarios at N={size}.", stacklevel=2)
+                continue
+
+            fig, ax = plt.subplots(figsize=(7.4, 3.1), layout="constrained")
+            tidy(ax, f"Settlement risk by policy at N = {size}", rate=True)
+            x = np.arange(3)
+            for j, (_, rates) in enumerate((first, second)):
+                bars = ax.bar(x + (j - 0.5) * 0.32, rates, width=0.32, color=colors[j + 1], label=models[j + 1])
+                ax.bar_label(bars, labels=[f"{rate:g}%" for rate in rates], padding=2, fontsize=8)
+            ax.set_xticks(x, ["Joint violation", f"Any member loss > {risk['ir_loss_limit_DKK']:g} DKK",
+                             f"Manager deficit > {risk['deficit_limit_DKK']:g} DKK"])
+            ax.set_ylabel("Test scenarios (%)")
+            ax.legend(frameon=False)
+            save(fig, "Q3_Settlement_Tradeoff.pdf")
+            break
+    return files
